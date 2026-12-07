@@ -77,3 +77,10 @@ int random_fill_iterator(void *arg, unsigned char *out, size_t out_len) {
 int random_fill_buffer(byte_array_t buffer) {
     return random_fill_iterator(NULL, buffer.data, buffer.len);
 }
+
+#ifdef ENABLE_PQC
+int randombytes(uint8_t *out, size_t outlen);
+int randombytes(uint8_t *out, size_t outlen) {
+    return random_fill_iterator(NULL, out, outlen);
+}
+#endif

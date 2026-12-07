@@ -247,6 +247,10 @@ bool is_busy(void) {
     return timeout > 0;
 }
 
+bool card_is_busy(uint8_t itf) {
+    return card_locked_itf == itf && is_busy();
+}
+
 void usb_send_event(uint32_t flag) {
 #ifndef ENABLE_EMULATION
     mutex_enter_blocking(&mutex);

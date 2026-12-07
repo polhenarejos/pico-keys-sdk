@@ -105,6 +105,7 @@ extern void usb_send_event(uint32_t flag);
 extern void timeout_stop(void);
 extern void timeout_start(void);
 extern bool is_busy(void);
+extern bool card_is_busy(uint8_t itf);
 extern void usb_desc_setup(void);
 
 #ifdef USB_ITF_HID

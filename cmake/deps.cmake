@@ -3,7 +3,7 @@ include(FetchContent)
 option(ENABLE_EDDSA "Enable/disable EdDSA support" OFF)
 configure_bool_option(
     ENABLE_EDDSA
-    ""
+    ENABLE_EDDSA
     "EdDSA support:\t\t enabled"
     "EdDSA support:\t\t disabled"
 )

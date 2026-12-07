@@ -21,6 +21,10 @@
 #include "pico_time.h"
 #ifndef ENABLE_EMULATION
 #include "tusb.h"
+#if defined(ESP_PLATFORM)
+#include <stdatomic.h>
+static portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
+#endif
 #else
 #include "emulation.h"
 #endif
@@ -35,18 +39,24 @@ bool is_nk = false;
 uint8_t (*get_version_major)(void) = NULL;
 uint8_t (*get_version_minor)(void) = NULL;
 
+// On ESP32 the USB callbacks and hid_task run in separate tasks.
+#ifdef ESP_PLATFORM
+#define HID_FLAG atomic_bool
+#define HID_LOAD(flag) atomic_load(&(flag))
+#define HID_STORE(flag, value) atomic_store(&(flag), (value))
+#else
+#define HID_FLAG bool
+#define HID_LOAD(flag) (flag)
+#define HID_STORE(flag, value) ((flag) = (value))
+#endif
+
 #define CTAPHID_KEEPALIVE_CANCEL_STATUS 0x2D
 
-static usb_buffer_t *hid_tx = NULL;
-static queue_t hid_rx;
-#ifdef ESP_PLATFORM
-static queue_t hid_tx_complete;
-#endif
+static usb_buffer_t *hid_rx = NULL, *hid_tx = NULL;
 static queue_t control_replies;
-static CTAPHID_FRAME request_frame;
-static CTAPHID_FRAME resync_request;
-static bool cancel_requested;
-static bool control_reply_in_flight;
+static CTAPHID_FRAME control_reply, resync_reply;
+static bool control_write;
+static HID_FLAG command_pending, cancel_requested, resync_pending;
 
 PACK(
 typedef struct msg_packet {
@@ -60,8 +70,10 @@ msg_packet_t msg_packet = { 0 };
 static uint16_t *send_buffer_size = NULL;
 static write_status_t *last_write_result = NULL;
 
-CTAPHID_FRAME *ctap_req = &request_frame, *ctap_resp = NULL;
+CTAPHID_FRAME *ctap_req = NULL, *ctap_resp = NULL;
 static void send_keepalive(void);
+static bool accept_hid_report(const CTAPHID_FRAME *incoming);
+int driver_process_usb_packet_hid(uint16_t read);
 int driver_write_hid(uint8_t itf, const_byte_array_t buffer);
 static int driver_process_usb_nopacket_hid(void);
 void hid_init(void);
@@ -81,13 +93,12 @@ void hid_init(void) {
     if (last_write_result == NULL) {
         last_write_result = (write_status_t *)calloc(ITF_HID_TOTAL, sizeof(write_status_t));
     }
+    if (hid_rx == NULL) {
+        hid_rx = (usb_buffer_t *)calloc(ITF_HID_TOTAL, sizeof(usb_buffer_t));
+        queue_init(&control_replies, sizeof(CTAPHID_FRAME), 16);
+    }
     if (hid_tx == NULL) {
         hid_tx = (usb_buffer_t *)calloc(ITF_HID_TOTAL, sizeof(usb_buffer_t));
-        queue_init(&hid_rx, sizeof(CTAPHID_FRAME), 16);
-#ifdef ESP_PLATFORM
-        queue_init(&hid_tx_complete, sizeof(CTAPHID_FRAME), 1);
-#endif
-        queue_init(&control_replies, sizeof(CTAPHID_FRAME), 16);
     }
 }
 
@@ -108,6 +119,7 @@ int driver_init_hid(void) {
         _init = true;
     }
 #endif
+    ctap_req = (CTAPHID_FRAME *) (hid_rx[ITF_HID_CTAP].buffer + hid_rx[ITF_HID_CTAP].r_ptr);
     apdu.header = ctap_req->init.data;
 
     ctap_resp = (CTAPHID_FRAME *) (hid_tx[ITF_HID_CTAP].buffer);
@@ -228,43 +240,52 @@ static void send_hid_report(uint8_t report_id) {
 }
 #endif
 
-static void hid_report_complete(const CTAPHID_FRAME *req) {
-    uint8_t itf = ITF_HID_CTAP;
-    if (last_write_result[itf] != WRITE_PENDING) {
-        return;
-    }
-    last_write_result[itf] = WRITE_SUCCESS;
-    if (control_reply_in_flight) {
-        control_reply_in_flight = false;
-        return;
-    }
-
-    bool first = FRAME_TYPE(req) == TYPE_INIT;
-    if (first && req->init.cmd == CTAPHID_KEEPALIVE) {
-        return;
-    }
-
-    send_buffer_size[itf] -= MIN(first ? 57 : 59, send_buffer_size[itf]);
-    if (send_buffer_size[itf] > 0) {
-        ctap_resp = (CTAPHID_FRAME *)((uint8_t *)ctap_resp + 59);
-        ctap_resp->cid = req->cid;
-        ctap_resp->cont.seq = first ? 0 : FRAME_SEQ(req) + 1;
-        hid_tx[itf].r_ptr += 59;
-    }
-    else {
-        hid_tx[itf].r_ptr += HID_RPT_SIZE;
-    }
-    if (hid_tx[itf].r_ptr >= hid_tx[itf].w_ptr) {
-        hid_tx[itf].r_ptr = hid_tx[itf].w_ptr = 0;
-    }
-}
-
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {
-    if (instance == ITF_HID_CTAP && len == HID_RPT_SIZE) {
+    //printf("report_complete %d %d %d\n", instance, len, send_buffer_size[instance]);
+    if (instance == ITF_HID_CTAP && len == 64) {
 #ifdef ESP_PLATFORM
-        queue_try_add(&hid_tx_complete, report);
-#else
-        hid_report_complete((const CTAPHID_FRAME *)report);
+        taskENTER_CRITICAL(&mutex);
+#endif
+        if (control_write) {
+            control_write = false;
+            last_write_result[instance] = WRITE_SUCCESS;
+#ifdef ESP_PLATFORM
+            taskEXIT_CRITICAL(&mutex);
+#endif
+            return;
+        }
+        CTAPHID_FRAME *req = (CTAPHID_FRAME *) report;
+        if (last_write_result[instance] == WRITE_PENDING) {
+            last_write_result[instance] = WRITE_SUCCESS;
+            if (FRAME_TYPE(req) == TYPE_INIT) {
+                if (req->init.cmd != CTAPHID_KEEPALIVE) {
+                    send_buffer_size[instance] -= MIN(64 - 7, send_buffer_size[instance]);
+                }
+            }
+            else {
+                send_buffer_size[instance] -= MIN(64 - 5, send_buffer_size[instance]);
+            }
+        }
+        if (last_write_result[instance] == WRITE_SUCCESS) {
+            if (FRAME_TYPE(req) != TYPE_INIT || req->init.cmd != CTAPHID_KEEPALIVE) {
+                if (send_buffer_size[instance] > 0) {
+                    ctap_resp = (CTAPHID_FRAME *) ((uint8_t *) ctap_resp + 64 - 5);
+                    uint8_t seq = FRAME_TYPE(req) == TYPE_INIT ? 0 : FRAME_SEQ(req) + 1;
+                    ctap_resp->cid = req->cid;
+                    ctap_resp->cont.seq = seq;
+
+                    hid_tx[ITF_HID_CTAP].r_ptr += 64 - 5;
+                }
+                else {
+                    hid_tx[ITF_HID_CTAP].r_ptr += 64;
+                }
+            }
+        }
+        if (hid_tx[ITF_HID_CTAP].r_ptr >= hid_tx[ITF_HID_CTAP].w_ptr) {
+            hid_tx[ITF_HID_CTAP].r_ptr = hid_tx[ITF_HID_CTAP].w_ptr = 0;
+        }
+#ifdef ESP_PLATFORM
+        taskEXIT_CRITICAL(&mutex);
 #endif
     }
 }
@@ -274,12 +295,29 @@ int driver_write_hid(uint8_t itf, const_byte_array_t buffer) {
         return 0;
     }
     uint16_t buffer_len = (uint16_t)buffer.len;
-    if (last_write_result[itf] == WRITE_PENDING) {
+#ifdef ESP_PLATFORM
+    taskENTER_CRITICAL(&mutex);
+#endif
+    bool ready = last_write_result[itf] != WRITE_PENDING;
+    if (ready) {
+        control_write = buffer.data == (const uint8_t *)&control_reply;
+        last_write_result[itf] = WRITE_PENDING;
+    }
+#ifdef ESP_PLATFORM
+    taskEXIT_CRITICAL(&mutex);
+#endif
+    if (!ready) {
         return 0;
     }
-    last_write_result[itf] = WRITE_PENDING;
     if (!tud_hid_n_report(itf, 0, buffer.data, buffer_len)) {
+#ifdef ESP_PLATFORM
+        taskENTER_CRITICAL(&mutex);
+#endif
+        control_write = false;
         last_write_result[itf] = WRITE_FAILED;
+#ifdef ESP_PLATFORM
+        taskEXIT_CRITICAL(&mutex);
+#endif
         return 0;
     }
 #ifdef ENABLE_EMULATION
@@ -304,12 +342,20 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
             if (bufsize != HID_RPT_SIZE) {
                 return;
             }
-            queue_try_add(&hid_rx, buffer);
+            if (!accept_hid_report((const CTAPHID_FRAME *)buffer)) {
+                return;
+            }
+            memcpy(hid_rx[itf].buffer + hid_rx[itf].w_ptr, buffer, bufsize);
+            hid_rx[itf].w_ptr += bufsize;
+            int proc_pkt = driver_process_usb_packet_hid(bufsize);
+            if (proc_pkt == 0) {
+                driver_process_usb_nopacket_hid();
+            }
         }
     }
 }
 
-static uint32_t last_packet_time = 0;
+uint32_t last_packet_time = 0;
 int ctap_error(uint8_t error) {
     memset((uint8_t *)ctap_resp, 0, sizeof(CTAPHID_FRAME));
     ctap_resp->cid = ctap_req->cid;
@@ -339,33 +385,6 @@ static uint32_t allocate_cid(void) {
     return cid;
 }
 
-uint8_t thread_type = 0; //1 is APDU, 2 is CBOR
-extern int cbor_process(uint8_t last_cmd, const uint8_t *data, size_t len);
-static uint32_t last_keepalive_time = 0;
-
-int driver_process_usb_nopacket_hid(void) {
-    if (last_packet_time > 0 && board_millis() - last_packet_time > 500) {
-        ctap_error(CTAP1_ERR_MSG_TIMEOUT);
-    }
-    return 0;
-}
-
-extern const uint8_t fido_aid[], u2f_aid[], oath_aid[];
-extern void *cbor_thread(void *);
-
-uint16_t *get_send_buffer_size(uint8_t itf) {
-    return &send_buffer_size[itf];
-}
-
-static void queue_hid_error(uint32_t cid, uint8_t error) {
-    CTAPHID_FRAME reply = { 0 };
-    reply.cid = cid;
-    reply.init.cmd = CTAPHID_ERROR;
-    reply.init.bcntl = 1;
-    reply.init.data[0] = error;
-    queue_try_add(&control_replies, &reply);
-}
-
 static void format_init_reply(const CTAPHID_FRAME *request, CTAPHID_FRAME *reply) {
     CTAPHID_INIT_RESP *resp = (CTAPHID_INIT_RESP *)reply->init.data;
     memcpy(resp->nonce, request->init.data, sizeof(resp->nonce));
@@ -379,83 +398,107 @@ static void format_init_reply(const CTAPHID_FRAME *request, CTAPHID_FRAME *reply
     reply->init.bcntl = 17;
 }
 
-static bool hid_response_pending(void) {
-    return hid_tx[ITF_HID_CTAP].w_ptr > 0 ||
-           (last_write_result[ITF_HID_CTAP] == WRITE_PENDING && !control_reply_in_flight);
-}
-
-static bool accept_hid_request(const CTAPHID_FRAME *incoming) {
+static bool accept_hid_report(const CTAPHID_FRAME *incoming) {
     bool first = FRAME_TYPE(incoming) == TYPE_INIT;
     bool init = first && incoming->init.cmd == CTAPHID_INIT;
-    bool executing = card_is_busy(ITF_HID);
-    bool sending = hid_response_pending();
-    bool active = msg_packet.len > 0 || executing || sending;
+    bool executing = HID_LOAD(command_pending);
+    bool resync = HID_LOAD(resync_pending);
+    bool sending = hid_tx[ITF_HID_CTAP].w_ptr != 0;
+    bool active = executing || sending || resync || msg_packet.len != 0;
+    bool owner = active && incoming->cid == ctap_req->cid;
 
     if (first && incoming->init.cmd == CTAPHID_CANCEL) {
-        if (executing && incoming->cid == ctap_req->cid && last_cmd == CTAPHID_CBOR && MSG_LEN(incoming) == 0) {
-            cancel_requested = true;
+        if (executing && owner && last_cmd == CTAPHID_CBOR && MSG_LEN(incoming) == 0) {
+            HID_STORE(cancel_requested, true);
             cancel_button = true;
         }
         return false;
     }
+
+    uint8_t error = 0;
     if (incoming->cid == 0 || (incoming->cid == CID_BROADCAST && !init)) {
-        queue_hid_error(incoming->cid, CTAP1_ERR_INVALID_CHANNEL);
-        return false;
+        error = CTAP1_ERR_INVALID_CHANNEL;
     }
-    if (init && MSG_LEN(incoming) != sizeof(CTAPHID_INIT_REQ)) {
-        queue_hid_error(incoming->cid, CTAP1_ERR_INVALID_LEN);
-        return false;
+    else if (init && MSG_LEN(incoming) != sizeof(CTAPHID_INIT_REQ)) {
+        error = CTAP1_ERR_INVALID_LEN;
     }
-    if (init && incoming->cid == CID_BROADCAST && (active || is_busy())) {
-        // Channel allocation can proceed without touching the current transaction.
+    else if (init && incoming->cid == CID_BROADCAST && (active || is_busy())) {
         CTAPHID_FRAME reply = { 0 };
         format_init_reply(incoming, &reply);
         queue_try_add(&control_replies, &reply);
         return false;
     }
-    if ((active && incoming->cid != ctap_req->cid) || (!executing && is_busy()) ||
-        (board_millis() < lock && incoming->cid != lock_cid && incoming->cid != CID_BROADCAST)) {
-        if (first) {
-            queue_hid_error(incoming->cid, CTAP1_ERR_CHANNEL_BUSY);
+    else if (init && owner && !resync && (executing || sending)) {
+        format_init_reply(incoming, &resync_reply);
+        if (executing && last_cmd == CTAPHID_CBOR) {
+            HID_STORE(cancel_requested, true);
+            cancel_button = true;
         }
+        HID_STORE(resync_pending, true);
         return false;
     }
-    if (executing || sending) {
-        if (init) {
-            resync_request = *incoming;
-            if (executing && last_cmd == CTAPHID_CBOR) {
-                cancel_requested = true;
-                cancel_button = true;
-            }
+    else if (executing || sending || resync || (active && !owner) || is_busy() ||
+             (board_millis() < lock && incoming->cid != lock_cid && incoming->cid != CID_BROADCAST)) {
+        if (!first) {
+            return false;
         }
-        else if (first) {
-            queue_hid_error(incoming->cid, CTAP1_ERR_CHANNEL_BUSY);
-        }
-        return false;
+        error = CTAP1_ERR_CHANNEL_BUSY;
     }
-    if (!first && msg_packet.len == 0) {
-        return false;
+    if (error == 0) {
+        return true;
     }
 
-    return true;
+    // Reply without touching the active channel's request or response.
+    CTAPHID_FRAME reply = { 0 };
+    reply.cid = incoming->cid;
+    reply.init.cmd = CTAPHID_ERROR;
+    reply.init.bcntl = 1;
+    reply.init.data[0] = error;
+    queue_try_add(&control_replies, &reply);
+    return false;
 }
 
-static void driver_process_usb_packet_hid(const CTAPHID_FRAME *incoming) {
-    if (accept_hid_request(incoming)) {
-        int apdu_sent = 0;
-        request_frame = *incoming;
+uint8_t thread_type = 0; //1 is APDU, 2 is CBOR
+extern int cbor_process(uint8_t last_cmd, const uint8_t *data, size_t len);
+static uint32_t last_keepalive_time = 0;
+
+int driver_process_usb_nopacket_hid(void) {
+    if (last_packet_time > 0 && last_packet_time + 500 < board_millis()) {
+        ctap_error(CTAP1_ERR_MSG_TIMEOUT);
+        last_packet_time = 0;
+        msg_packet.len = msg_packet.current_len = 0;
+    }
+    return 0;
+}
+
+extern const uint8_t fido_aid[], u2f_aid[], oath_aid[];
+extern void *cbor_thread(void *);
+
+uint16_t *get_send_buffer_size(uint8_t itf) {
+    return &send_buffer_size[itf];
+}
+
+int driver_process_usb_packet_hid(uint16_t read) {
+    int apdu_sent = 0;
+    if (read == HID_RPT_SIZE) {
         driver_init_hid();
+
+        hid_rx[ITF_HID_CTAP].r_ptr += HID_RPT_SIZE;
+        if (hid_rx[ITF_HID_CTAP].r_ptr >= hid_rx[ITF_HID_CTAP].w_ptr) {
+            hid_rx[ITF_HID_CTAP].r_ptr = hid_rx[ITF_HID_CTAP].w_ptr = 0;
+        }
         last_packet_time = board_millis();
         DEBUG_PAYLOAD((uint8_t *)ctap_req, HID_RPT_SIZE);
-        bool init = FRAME_TYPE(ctap_req) == TYPE_INIT && ctap_req->init.cmd == CTAPHID_INIT;
+        if (FRAME_TYPE(ctap_req) == TYPE_CONT && msg_packet.len == 0) {
+            last_packet_time = 0;
+            return 0;
+        }
         if (FRAME_TYPE(ctap_req) == TYPE_INIT) {
             if (MSG_LEN(ctap_req) > CTAP_MAX_PACKET_SIZE) {
-                ctap_error(CTAP1_ERR_INVALID_LEN);
-                return;
+                return ctap_error(CTAP1_ERR_INVALID_LEN);
             }
-            if (msg_packet.len > 0 && !init) {
-                ctap_error(CTAP1_ERR_INVALID_SEQ);
-                return;
+            if (msg_packet.len > 0 && ctap_req->init.cmd != CTAPHID_INIT) {
+                return ctap_error(CTAP1_ERR_INVALID_SEQ);
             }
             printf("command %x\n", FRAME_CMD(ctap_req));
             printf("len %d\n", MSG_LEN(ctap_req));
@@ -470,15 +513,14 @@ static void driver_process_usb_packet_hid(const CTAPHID_FRAME *incoming) {
         }
         else {
             if (last_seq != ctap_req->cont.seq) {
-                ctap_error(CTAP1_ERR_INVALID_SEQ);
-                return;
+                return ctap_error(CTAP1_ERR_INVALID_SEQ);
             }
             size_t chunk_len = MIN(64 - 5, msg_packet.len - msg_packet.current_len);
             memcpy(msg_packet.data + msg_packet.current_len, ctap_req->cont.data, chunk_len);
             msg_packet.current_len += chunk_len;
             last_seq++;
         }
-        if (init) {
+        if (ctap_req->init.cmd == CTAPHID_INIT) {
             card_exit();
             timeout_stop();
             init_fido();
@@ -489,8 +531,7 @@ static void driver_process_usb_packet_hid(const CTAPHID_FRAME *incoming) {
         }
         else if (ctap_req->init.cmd == CTAPHID_WINK) {
             if (MSG_LEN(ctap_req) != 0) {
-                ctap_error(CTAP1_ERR_INVALID_LEN);
-                return;
+                return ctap_error(CTAP1_ERR_INVALID_LEN);
             }
             last_packet_time = 0;
             memcpy(ctap_resp, ctap_req, sizeof(CTAPHID_FRAME));
@@ -520,16 +561,13 @@ static void driver_process_usb_packet_hid(const CTAPHID_FRAME *incoming) {
         }
         else if (ctap_req->init.cmd == CTAPHID_LOCK) {
             if (MSG_LEN(ctap_req) != 1) {
-                ctap_error(CTAP1_ERR_INVALID_LEN);
-                return;
+                return ctap_error(CTAP1_ERR_INVALID_LEN);
             }
             if (ctap_req->init.data[0] > 10) {
-                ctap_error(CTAP1_ERR_INVALID_PARAMETER);
-                return;
+                return ctap_error(CTAP1_ERR_INVALID_PARAMETER);
             }
             if (board_millis() < lock && ctap_req->cid != lock_cid) {
-                ctap_error(CTAP1_ERR_CHANNEL_BUSY);
-                return;
+                return ctap_error(CTAP1_ERR_CHANNEL_BUSY);
             }
             if (ctap_req->init.data[0] == 0) {
                 lock = 0;
@@ -614,16 +652,14 @@ static void driver_process_usb_packet_hid(const CTAPHID_FRAME *incoming) {
             msg_packet.len = msg_packet.current_len = 0;
             last_packet_time = 0;
             if (apdu_sent < 0) {
-                ctap_error((uint8_t)(-apdu_sent));
-                return;
+                return ctap_error((uint8_t)(-apdu_sent));
             }
             last_keepalive_time = 0;
             send_keepalive();
         }
         else {
             if (msg_packet.len == 0) {
-                ctap_error(CTAP1_ERR_INVALID_CMD);
-                return;
+                return ctap_error(CTAP1_ERR_INVALID_CMD);
             }
         }
         // echo back anything we received from host
@@ -636,9 +672,12 @@ static void driver_process_usb_packet_hid(const CTAPHID_FRAME *incoming) {
             else if (apdu_sent == 2) {
                 card_start(ITF_HID, cbor_thread);
             }
+            HID_STORE(cancel_requested, false);
+            HID_STORE(command_pending, true);
             usb_send_event(EV_CMD_AVAILABLE);
         }
     }
+    return apdu_sent;
 }
 
 static void send_keepalive(void) {
@@ -691,13 +730,7 @@ void driver_exec_finished_cont_hid(uint8_t itf, uint16_t size_next, uint16_t off
     }
 }
 
-static void ctap_hid_task(void) {
-#ifdef ESP_PLATFORM
-    CTAPHID_FRAME completed;
-    if (queue_try_remove(&hid_tx_complete, &completed)) {
-        hid_report_complete(&completed);
-    }
-#endif
+void hid_task(void) {
     const uint32_t status_poll_interval_ms = 1;
     static uint32_t last_status_poll_ms = 0;
 #ifdef ENABLE_EMULATION
@@ -712,62 +745,56 @@ static void ctap_hid_task(void) {
         emul_rx_size = 0;
     }
 #endif
-    driver_process_usb_nopacket_hid();
+    int proc_pkt = 0;
+    if (hid_rx[ITF_HID_CTAP].w_ptr - hid_rx[ITF_HID_CTAP].r_ptr >= 64) {
+        //proc_pkt = driver_process_usb_packet_hid(64);
+    }
+    if (proc_pkt == 0) {
+        driver_process_usb_nopacket_hid();
+    }
     uint32_t now_ms = board_millis();
     if (now_ms - last_status_poll_ms >= status_poll_interval_ms) {
         last_status_poll_ms = now_ms;
         int status = card_status(ITF_HID);
         if (status == PICOKEYS_OK) {
-            if (resync_request.cid == 0) {
-                if (cancel_requested) {
-                    ctap_resp->init.data[0] = CTAPHID_KEEPALIVE_CANCEL_STATUS;
-                    apdu.sw = 0;
-                    driver_exec_finished_hid(1);
-                }
-                else {
-                    driver_exec_finished_hid(finished_data_size);
-                }
+            if (HID_LOAD(resync_pending)) {
+                apdu.sw = 0;
             }
-            cancel_requested = false;
+            else if (HID_LOAD(cancel_requested)) {
+                ctap_resp->init.data[0] = CTAPHID_KEEPALIVE_CANCEL_STATUS;
+                apdu.sw = 0;
+                driver_exec_finished_hid(1);
+            }
+            else {
+                driver_exec_finished_hid(finished_data_size);
+            }
+            HID_STORE(cancel_requested, false);
+            HID_STORE(command_pending, false);
         }
-        else if (status == PICOKEYS_ERR_BLOCKED && !cancel_requested && resync_request.cid == 0) {
+        else if (status == PICOKEYS_ERR_BLOCKED) {
             send_keepalive();
         }
-        if (cancel_requested) {
+        else if (HID_LOAD(command_pending) && !card_is_busy(ITF_HID)) {
+            HID_STORE(cancel_requested, false);
+            HID_STORE(command_pending, false);
+        }
+        if (HID_LOAD(command_pending) && HID_LOAD(cancel_requested)) {
             cancel_button = true;
         }
     }
-
-    if (resync_request.cid != 0 && !card_is_busy(ITF_HID) && !hid_response_pending()) {
-        driver_process_usb_packet_hid(&resync_request);
-        resync_request.cid = 0;
+    if (HID_LOAD(resync_pending) && !HID_LOAD(command_pending) && !is_busy() &&
+        hid_tx[ITF_HID_CTAP].w_ptr == 0 && queue_try_add(&control_replies, &resync_reply)) {
+        card_exit();
+        init_fido();
+        HID_STORE(resync_pending, false);
     }
-
-    CTAPHID_FRAME incoming;
-    while (!queue_is_full(&control_replies) && queue_try_remove(&hid_rx, &incoming)) {
-        driver_process_usb_packet_hid(&incoming);
+    if (hid_tx[ITF_HID_CTAP].w_ptr > hid_tx[ITF_HID_CTAP].r_ptr) {
+        driver_write_hid(ITF_HID_CTAP, CONST_BYTE_ARRAY(hid_tx[ITF_HID_CTAP].buffer + hid_tx[ITF_HID_CTAP].r_ptr, 64));
     }
-    if (last_write_result[ITF_HID_CTAP] != WRITE_PENDING) {
-        static CTAPHID_FRAME reply;
-        if (hid_tx[ITF_HID_CTAP].w_ptr > hid_tx[ITF_HID_CTAP].r_ptr) {
-            driver_write_hid(ITF_HID_CTAP, CONST_BYTE_ARRAY(hid_tx[ITF_HID_CTAP].buffer + hid_tx[ITF_HID_CTAP].r_ptr, 64));
+    else if (control_reply.init.cmd != 0 || queue_try_remove(&control_replies, &control_reply)) {
+        if (driver_write_hid(ITF_HID_CTAP, CONST_BYTE_ARRAY((const uint8_t *)&control_reply, sizeof(control_reply))) > 0) {
+            control_reply.init.cmd = 0;
         }
-        // A control reply must leave the active response's buffer and sequence untouched.
-        else if (reply.init.cmd != 0 || queue_try_remove(&control_replies, &reply)) {
-            control_reply_in_flight = true;
-            if (driver_write_hid(ITF_HID_CTAP, CONST_BYTE_ARRAY((const uint8_t *)&reply, sizeof(reply))) > 0) {
-                reply.init.cmd = 0;
-            }
-            else {
-                control_reply_in_flight = false;
-            }
-        }
-    }
-}
-
-void hid_task(void) {
-    if (ITF_HID_CTAP != ITF_INVALID) {
-        ctap_hid_task();
     }
 #ifndef ENABLE_EMULATION
     /* Keyboard ITF */

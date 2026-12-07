@@ -29,7 +29,6 @@ typedef QueueHandle_t queue_t;
 #define queue_remove_blocking(a,b) xQueueReceive(*(a), b, portMAX_DELAY)
 #define queue_try_add(a,b) xQueueSend(*(a), b, 0)
 #define queue_is_empty(a) (uxQueueMessagesWaiting(*(a)) == 0)
-#define queue_is_full(a) (uxQueueSpacesAvailable(*(a)) == 0)
 #define queue_try_remove(a,b) xQueueReceive(*(a), b, 0)
 extern TaskHandle_t hcore0, hcore1;
 #ifdef CONFIG_IDF_TARGET_ESP32S3

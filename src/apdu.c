@@ -26,6 +26,9 @@
 #ifdef ENABLE_EMULATION
 #include "emulation.h"
 #endif
+#ifdef USB_ITF_HID
+extern bool is_nk;
+#endif
 
 uint8_t *rdata_gr = NULL;
 uint16_t rdata_bk = 0x0;
@@ -44,7 +47,102 @@ static bool apdu_data_staged = false;
 
 struct apdu apdu;
 
+typedef enum {
+    APDU_CONTEXT_NONE,
+    APDU_CONTEXT_CCID,
+    APDU_CONTEXT_HID
+} apdu_context_t;
+
+static bool apdu_from_ccid = false;
+static apdu_context_t active_apdu_context = APDU_CONTEXT_NONE;
+static apdu_context_t last_apdu_context = APDU_CONTEXT_NONE;
+/* Keep only the selected app identity; interface handoffs always reset its context. */
+static app_t *ccid_app = NULL;
+
+static void reset_apdu_context(void) {
+    if (current_app && current_app->unload) {
+        current_app->unload();
+    }
+
+    current_app = NULL;
+    is_chaining = false;
+    chain_ptr = NULL;
+    memset(chain_buf, 0, sizeof(chain_buf));
+    apdu_data_staged = false;
+    response_pending = false;
+    rdata_gr = NULL;
+    rdata_bk = 0;
+    apdu.header = NULL;
+    apdu.data = NULL;
+    apdu.nc = 0;
+    apdu.ne = 0;
+    apdu.rlen = 0;
+    apdu.sw = 0;
+}
+
+static void switch_apdu_context(apdu_context_t context) {
+    if (active_apdu_context == context) {
+        return;
+    }
+
+    reset_apdu_context();
+    active_apdu_context = context;
+}
+
+static void restore_ccid_app(void) {
+#ifdef USB_ITF_HID
+    is_nk = false;
+#endif
+    if (active_apdu_context == APDU_CONTEXT_CCID) {
+        return;
+    }
+
+    switch_apdu_context(APDU_CONTEXT_CCID);
+    if (ccid_app == NULL) {
+        return;
+    }
+
+    current_app = ccid_app;
+    if (current_app->select_aid(current_app, 1) == PICOKEYS_OK) {
+        return;
+    }
+
+    if (current_app->unload) {
+        current_app->unload();
+    }
+    current_app = NULL;
+    active_apdu_context = APDU_CONTEXT_NONE;
+}
+
+int select_app_hid(const_byte_array_t aid) {
+    switch_apdu_context(APDU_CONTEXT_HID);
+    return select_app(aid);
+}
+
+static int process_apdu_selected(void);
+
 int process_apdu(void) {
+    bool from_ccid = apdu_from_ccid;
+    last_apdu_context = from_ccid ? APDU_CONTEXT_CCID : APDU_CONTEXT_HID;
+    if (from_ccid) {
+        restore_ccid_app();
+    }
+    else {
+        switch_apdu_context(APDU_CONTEXT_HID);
+    }
+
+    int result = process_apdu_selected();
+    if (from_ccid) {
+        if (current_app) {
+            ccid_app = current_app;
+            active_apdu_context = APDU_CONTEXT_CCID;
+        }
+    }
+    apdu_from_ccid = false;
+    return result;
+}
+
+static int process_apdu_selected(void) {
     bool is_select = INS(apdu) == 0xA4 && P1(apdu) == 0x04 && (P2(apdu) == 0x00 || P2(apdu) == 0x04);
     bool chain_assembled = false;
     int result;
@@ -122,7 +220,14 @@ int process_apdu(void) {
         result = SW_CLA_NOT_SUPPORTED();
     }
     else if (INS(apdu) == 0xA4 && P1(apdu) == 0x04 && (P2(apdu) == 0x00 || P2(apdu) == 0x4)) { //select by AID
-        if (select_app(CONST_BYTE_ARRAY(apdu.data, apdu.nc)) == PICOKEYS_OK) {
+        int select_result;
+        if (apdu_from_ccid) {
+            select_result = select_app(CONST_BYTE_ARRAY(apdu.data, apdu.nc));
+        }
+        else {
+            select_result = select_app_hid(CONST_BYTE_ARRAY(apdu.data, apdu.nc));
+        }
+        if (select_result == PICOKEYS_OK) {
             result = SW_OK();
         }
         else {
@@ -298,10 +403,14 @@ static uint16_t apdu_process_internal(uint8_t itf, const_byte_array_t buffer, bo
 }
 
 uint16_t apdu_process(uint8_t itf, const_byte_array_t buffer) {
+    apdu_from_ccid = false;
+    switch_apdu_context(APDU_CONTEXT_HID);
     return apdu_process_internal(itf, buffer, false);
 }
 
 uint16_t apdu_process_ccid(uint8_t itf, const_byte_array_t buffer) {
+    apdu_from_ccid = true;
+    restore_ccid_app();
     return apdu_process_internal(itf, buffer, true);
 }
 
@@ -320,6 +429,9 @@ void *apdu_thread(void *arg) {
         uint32_t m = 0;
         queue_remove_blocking(&usb_to_card_q, &m);
         uint32_t flag = m + 1;
+        if (m == EV_EXIT) {
+            break;
+        }
         if (m != EV_CMD_AVAILABLE) {
             queue_add_blocking(&card_to_usb_q, &flag);
         }
@@ -345,10 +457,13 @@ done:   ;
 #endif
     }
     //printf("EXIT !!!!!!\n");
-    if (current_app && current_app->unload) {
-        current_app->unload();
-        current_app = NULL;
+    if (last_apdu_context != APDU_CONTEXT_NONE && active_apdu_context == last_apdu_context) {
+        reset_apdu_context();
+        active_apdu_context = APDU_CONTEXT_NONE;
     }
+    apdu_from_ccid = false;
+    uint32_t exit_flag = EV_EXIT + 1;
+    queue_add_blocking(&card_to_usb_q, &exit_flag);
     return NULL;
 }
 

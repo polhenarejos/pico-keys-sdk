@@ -92,6 +92,7 @@ extern void usb_task(void);
 extern queue_t usb_to_card_q;
 extern queue_t card_to_usb_q;
 
+extern void card_prepare(uint8_t, void *(*func)(void *));
 extern void card_start(uint8_t, void *(*func)(void *));
 extern void card_exit(void);
 extern int card_status(uint8_t itf);

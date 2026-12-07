@@ -343,6 +343,9 @@ int driver_process_usb_packet_ccid(uint8_t itf, uint16_t rx_read) {
                 ccid_write_fast(itf, CONST_BYTE_ARRAY((const uint8_t *)ccid_resp_fast[itf], 18));
             }
             else if (ccid_header[itf]->bMessageType == CCID_XFR_BLOCK) {
+#ifndef ENABLE_EMULATION
+                card_prepare(sc_itf_to_usb_itf(itf), apdu_thread);
+#endif
                 apdu.rdata = &ccid_response[itf]->apdu;
                 apdu_sent = apdu_process_ccid(itf, CONST_BYTE_ARRAY(&ccid_header[itf]->apdu, (uint16_t)ccid_header[itf]->dwLength));
 #ifndef ENABLE_EMULATION

@@ -102,10 +102,8 @@ int driver_init_hid(void) {
     }
 #endif
     ctap_req = (CTAPHID_FRAME *) (hid_rx[ITF_HID_CTAP].buffer + hid_rx[ITF_HID_CTAP].r_ptr);
-    apdu.header = ctap_req->init.data;
 
     ctap_resp = (CTAPHID_FRAME *) (hid_tx[ITF_HID_CTAP].buffer);
-    apdu.rdata = ctap_resp->init.data;
     memset(ctap_resp, 0, sizeof(CTAPHID_FRAME));
 
     usb_set_timeout_counter(ITF_HID, 200);
@@ -554,13 +552,17 @@ int driver_process_usb_packet_hid(uint16_t read) {
                  (msg_packet.len == 0 ||
                   (msg_packet.len == msg_packet.current_len && msg_packet.len > 0))) {
             if (last_cmd == CTAPHID_OTP) {
+                card_prepare(ITF_HID, apdu_thread);
+                apdu.rdata = ctap_resp->init.data;
                 is_nk = true;
 #ifdef ENABLE_OATH_APP
-                select_app(CONST_BYTE_ARRAY(oath_aid + 1, oath_aid[0]));
+                select_app_hid(CONST_BYTE_ARRAY(oath_aid + 1, oath_aid[0]));
 #endif
             }
             else {
-                select_app(CONST_BYTE_ARRAY(u2f_aid + 1, u2f_aid[0]));
+                card_prepare(ITF_HID, apdu_thread);
+                apdu.rdata = ctap_resp->init.data;
+                select_app_hid(CONST_BYTE_ARRAY(u2f_aid + 1, u2f_aid[0]));
             }
 
             thread_type = 1;
@@ -577,9 +579,11 @@ int driver_process_usb_packet_hid(uint16_t read) {
         }
         else if ((last_cmd == CTAPHID_CBOR || last_cmd >= CTAPHID_VENDOR_FIRST) &&
                  (msg_packet.len == 0 || (msg_packet.len == msg_packet.current_len && msg_packet.len > 0))) {
+            card_prepare(ITF_HID, cbor_thread);
+            apdu.rdata = ctap_resp->init.data;
+            select_app_hid(CONST_BYTE_ARRAY(fido_aid + 1, fido_aid[0]));
             thread_type = 2;
             cancel_button = false;
-            select_app(CONST_BYTE_ARRAY(fido_aid + 1, fido_aid[0]));
             if (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) {
                 apdu_sent = cbor_process(last_cmd, msg_packet.data, msg_packet.len);
             }

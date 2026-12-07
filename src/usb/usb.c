@@ -273,12 +273,19 @@ void card_init_core1(void) {
 
 volatile uint16_t finished_data_size = 0;
 
-void card_start(uint8_t itf, void *(*func)(void *)) {
-    timeout_start();
+void card_prepare(uint8_t itf, void *(*func)(void *)) {
     if (card_locked_itf != itf || card_locked_func != func) {
         if (card_locked_itf != ITF_TOTAL || card_locked_func != NULL) {
             card_exit();
+            timeout_stop();
         }
+    }
+}
+
+void card_start(uint8_t itf, void *(*func)(void *)) {
+    card_prepare(itf, func);
+    timeout_start();
+    if (card_locked_itf != itf || card_locked_func != func) {
         if (func) {
             multicore_reset_core1();
 #ifdef PICO_PLATFORM

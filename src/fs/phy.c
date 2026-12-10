@@ -179,6 +179,10 @@ int phy_unserialize_data(const_byte_array_t data, phy_data_t *phy) {
     if (!phy->led_order_present) {
         phy->led_order = PHY_LED_ORDER_RGB;
     }
+    if (!phy->enabled_curves_present) {
+        phy->enabled_curves = PHY_CURVE_ALL;
+        phy->enabled_curves_present = true;
+    }
     return PICOKEYS_OK;
 }
 

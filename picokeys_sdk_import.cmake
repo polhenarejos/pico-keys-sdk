@@ -87,6 +87,9 @@ if(ESP_PLATFORM)
             pico-keys-sdk/config/esp32/components/mlkem512
             pico-keys-sdk/config/esp32/components/mlkem768
             pico-keys-sdk/config/esp32/components/mlkem1024
+            pico-keys-sdk/config/esp32/components/mldsa44
+            pico-keys-sdk/config/esp32/components/mldsa65
+            pico-keys-sdk/config/esp32/components/mldsa87
         )
     endif()
 endif()

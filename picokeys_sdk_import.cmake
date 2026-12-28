@@ -91,6 +91,14 @@ if(ESP_PLATFORM)
             pico-keys-sdk/config/esp32/components/mldsa65
             pico-keys-sdk/config/esp32/components/mldsa87
         )
+        list(APPEND COMPONENTS
+            mlkem512
+            mlkem768
+            mlkem1024
+            mldsa44
+            mldsa65
+            mldsa87
+        )
     endif()
 endif()
 

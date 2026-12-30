@@ -561,9 +561,9 @@ if(ENABLE_PQC)
         mlkem768
         mlkem1024
         mlkem512
-        mldsa44
         mldsa65
         mldsa87
+        mldsa44
     )
 endif()
 

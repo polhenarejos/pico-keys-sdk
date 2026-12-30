@@ -15,7 +15,6 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     MLD_CONFIG_PARAMETER_SET=65
     MLD_CONFIG_MULTILEVEL_NO_SHARED
     MLD_CONFIG_NAMESPACE_PREFIX=mldsa
-    "MLD_CONFIG_FILE=\"${CMAKE_SOURCE_DIR}/src/fido/mldsa_native_config.h\""
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE
